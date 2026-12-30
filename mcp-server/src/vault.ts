@@ -22,8 +22,8 @@ export class Vault {
     this.audit = new Audit(path.join(dataDir, 'audit.log'));
     this.versionsDir = path.join(dataDir, 'versions');
     this.trashDir = path.join(dataDir, 'trash');
-    fsSync.mkdirSync(this.versionsDir, { recursive: true });
-    fsSync.mkdirSync(this.trashDir, { recursive: true });
+    fsSync.mkdirSync(this.versionsDir, { recursive: true, mode: 0o700 });
+    fsSync.mkdirSync(this.trashDir, { recursive: true, mode: 0o700 });
   }
 
   revisionOf(content: string): string {
@@ -46,9 +46,10 @@ export class Vault {
     const out: string[] = [];
     const walk = async (dir: string) => {
       for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+        if (e.isSymbolicLink()) continue;
         const full = path.join(dir, e.name);
         if (e.isDirectory()) await walk(full);
-        else out.push(this.sandbox.toRelative(full));
+        else if (e.isFile()) out.push(this.sandbox.toRelative(full));
       }
     };
     await walk(abs);
@@ -57,6 +58,7 @@ export class Vault {
 
   async write(rel: string, content: string, expectedRevision?: string): Promise<{ revision: string; created: boolean }> {
     const abs = this.sandbox.resolve(rel);
+    const canonical = this.sandbox.toRelative(abs);
     const prev = await fs.readFile(abs, 'utf8').catch(() => null);
     if (prev !== null && expectedRevision !== undefined) {
       if (this.revisionOf(prev) !== expectedRevision) {
@@ -66,38 +68,41 @@ export class Vault {
       }
     }
     if (prev !== null && prev !== content) {
-      await this.snapshot(rel, prev);
+      await this.snapshot(canonical, prev);
     }
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, content, 'utf8');
     const revision = this.revisionOf(content);
-    this.audit.log({ op: 'write', path: rel, revision, conflictChecked: expectedRevision !== undefined });
+    this.audit.log({ op: 'write', path: canonical, revision, conflictChecked: expectedRevision !== undefined });
     return { revision, created: prev === null };
   }
 
   async del(rel: string): Promise<{ trashedTo: string }> {
     const abs = this.sandbox.resolve(rel);
+    const canonical = this.sandbox.toRelative(abs);
     const content = await fs.readFile(abs, 'utf8').catch(() => {
       throw new Error(`File not found: ${rel}`);
     });
-    await this.snapshot(rel, content);
+    await this.snapshot(canonical, content);
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const trashed = path.join(this.trashDir, `${ts}__${sha256(rel).slice(0, 8)}__${path.basename(rel)}`);
+    const trashedName = `${ts}__${sha256(canonical).slice(0, 8)}__${path.basename(canonical)}`;
+    const trashed = path.join(this.trashDir, trashedName);
     await fs.copyFile(abs, trashed);
     await fs.unlink(abs);
-    this.audit.log({ op: 'delete', path: rel });
-    return { trashedTo: this.sandbox.toRelative(trashed) };
+    this.audit.log({ op: 'delete', path: canonical });
+    return { trashedTo: trashedName };
   }
 
   private async snapshot(rel: string, content: string): Promise<void> {
     const dir = path.join(this.versionsDir, sha256(rel).slice(0, 24));
-    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    await fs.writeFile(path.join(dir, ts), content, 'utf8');
+    await fs.writeFile(path.join(dir, ts), content, { encoding: 'utf8', mode: 0o600 });
   }
 
   async versions(rel: string): Promise<{ version: string; revision: string }[]> {
-    const dir = path.join(this.versionsDir, sha256(rel).slice(0, 24));
+    const canonical = this.sandbox.toRelative(this.sandbox.resolve(rel));
+    const dir = path.join(this.versionsDir, sha256(canonical).slice(0, 24));
     const names = await fs.readdir(dir).catch(() => [] as string[]);
     const out: { version: string; revision: string }[] = [];
     for (const name of names.sort().reverse()) {
@@ -108,12 +113,16 @@ export class Vault {
   }
 
   async restore(rel: string, version: string): Promise<{ revision: string }> {
-    const dir = path.join(this.versionsDir, sha256(rel).slice(0, 24));
-    const versionPath = path.join(dir, path.basename(version));
+    const canonical = this.sandbox.toRelative(this.sandbox.resolve(rel));
+    if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9-]+Z$/.test(version)) {
+      throw new Error(`Invalid version identifier: ${version}`);
+    }
+    const dir = path.join(this.versionsDir, sha256(canonical).slice(0, 24));
+    const versionPath = path.join(dir, version);
     const content = await fs.readFile(versionPath, 'utf8').catch(() => {
       throw new Error(`Version not found: ${version}`);
     });
-    return this.write(rel, content);
+    return this.write(canonical, content);
   }
 }
 
