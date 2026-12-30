@@ -3,7 +3,7 @@ import express from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerVaultTools, Vault } from './vault.js';
-import { authRouter, requireAuth } from './auth.js';
+import { createAuthFromEnv } from './auth.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? '127.0.0.1'; // never expose directly; cloudflared is the gatekeeper
@@ -15,6 +15,7 @@ if (!VAULT_DIR) {
   process.exit(1);
 }
 
+const { authRouter, requireAuth } = createAuthFromEnv();
 const vault = new Vault(VAULT_DIR, DATA_DIR);
 
 const newServer = (): McpServer => {

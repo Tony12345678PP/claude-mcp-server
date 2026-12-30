@@ -103,6 +103,9 @@ VAULT_DIR="/srv/mind-vault"
 ask "Vault 資料夾 [預設: /srv/mind-vault]: "
 read -r REPLY
 [[ -n "${REPLY}" ]] && VAULT_DIR="$REPLY"
+if [[ "$VAULT_DIR" != /* ]] || [[ "$VAULT_DIR" =~ [$'\r\n\t'] ]]; then
+  fail "Vault 路徑必須是絕對路徑且不可包含換行或控制字元。"
+fi
 mkdir -p "$VAULT_DIR"
 log "Vault 位置: $VAULT_DIR"
 
@@ -135,10 +138,10 @@ else
   if command -v apt-get >/dev/null; then
     apt-get update -y
     apt-get install -y ca-certificates curl gnupg
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+    curl --proto '=https' --tlsv1.2 -fsSL https://deb.nodesource.com/setup_20.x | bash -
     apt-get install -y nodejs
   elif command -v dnf >/dev/null; then
-    curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+    curl --proto '=https' --tlsv1.2 -fsSL https://rpm.nodesource.com/setup_20.x | bash -
     dnf install -y nodejs
   else
     fail "不支援的套件管理器。請手動安裝 Node.js >= 20 後重新執行本腳本。"
@@ -218,6 +221,7 @@ log "建置完成。"
 
 JWT_SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 if [[ ! -f "$ENV_FILE" ]]; then
+install -m 600 -o root -g root /dev/null "$ENV_FILE"
 cat > "$ENV_FILE" <<EOF
 PORT=3000
 HOST=127.0.0.1
@@ -226,7 +230,6 @@ DATA_DIR=$INSTALL_DIR/data
 JWT_SECRET=$JWT_SECRET
 AUTH_PASSWORD=$AUTH_PASSWORD
 EOF
-chmod 600 "$ENV_FILE"
 log "已產生設定檔 $ENV_FILE(含隨機產生的 JWT 金鑰)。"
 else
 log "沿用已有的設定檔 $ENV_FILE。"
@@ -234,18 +237,28 @@ fi
 
 if [[ -n "$TUNNEL_TOKEN" ]] && ! command -v cloudflared >/dev/null; then
   info "下載 cloudflared..."
-  ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
-  curl -fsSL -o /usr/local/bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH"
-  chmod +x /usr/local/bin/cloudflared
+  RAW_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  case "$RAW_ARCH" in
+    x86_64|amd64) ARCH="amd64" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+    armv7l|armhf) ARCH="arm" ;;
+    *) fail "不支援的架構: $RAW_ARCH" ;;
+  esac
+  curl --proto '=https' --tlsv1.2 -fsSL -o /usr/local/bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH"
+  chmod 755 /usr/local/bin/cloudflared
   log "cloudflared 安裝完成。"
 fi
-# 把 token 存進只有 root 可讀的檔案,重跑腳本不用再貼一次
+# 把 token 存進只有 root 可讀的環境檔(0600),絕不放進 systemd unit 或命令列參數
+TUNNEL_ENV_FILE="/etc/mcp-vault.tunnel.env"
 if [[ -n "$TUNNEL_TOKEN" ]]; then
-  printf '%s' "$TUNNEL_TOKEN" > /etc/mcp-vault.tunnel-token
-  chmod 600 /etc/mcp-vault.tunnel-token
+  if [[ "$TUNNEL_TOKEN" =~ [[:space:]] ]]; then
+    fail "無效的 Tunnel token(不可包含空白或換行字元)。"
+  fi
+  install -m 600 -o root -g root /dev/null "$TUNNEL_ENV_FILE"
+  printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" > "$TUNNEL_ENV_FILE"
 fi
 TUNNEL_TOKEN_FILE=""
-[[ -f /etc/mcp-vault.tunnel-token ]] && TUNNEL_TOKEN_FILE="/etc/mcp-vault.tunnel-token"
+[[ -f "$TUNNEL_ENV_FILE" ]] && TUNNEL_TOKEN_FILE="$TUNNEL_ENV_FILE"
 
 # ---------- 5b. 依執行模式啟動服務 ----------
 if [[ "$RUNTIME" == "systemd" ]]; then
@@ -277,9 +290,12 @@ Description=cloudflared tunnel for mind-library MCP
 After=network-online.target mcp-vault.service
 
 [Service]
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run --token $(cat $TUNNEL_TOKEN_FILE)
+EnvironmentFile=$TUNNEL_TOKEN_FILE
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
@@ -293,7 +309,7 @@ EOF
     log "已啟動服務:mcp-vault(127.0.0.1:3000)。"
   fi
 else
-  # WSL 無 systemd:提供 ctl 腳本 + nohup 背景程序
+  # WSL 無 systemd:提供 ctl 腳本 + nohup 背景程序(不將密鑰暴露於 ps 命令列)
   cat > /usr/local/bin/mcp-vault-ctl <<EOF
 #!/usr/bin/env bash
 # WSL 模式服務管理:start / stop / restart / status
@@ -301,22 +317,40 @@ set -u
 ENV_FILE="$ENV_FILE"
 INSTALL_DIR="$INSTALL_DIR"
 LOG_DIR="/var/log/mcp-vault"
-TOKEN_FILE="$TUNNEL_TOKEN_FILE"
+TOKEN_ENV_FILE="$TUNNEL_TOKEN_FILE"
 
 is_up()  { pgrep -f 'dist/index.js' >/dev/null; }
 cf_up()  { pgrep -f 'cloudflared tunnel' >/dev/null; }
 
+# 逐行解析 KEY=VALUE(絕不使用 source/eval,避免密碼含 \$ 或特殊字元被 shell 執行)
+load_env_file() {
+  local file="\$1" line key val
+  while IFS= read -r line || [[ -n "\$line" ]]; do
+    [[ -z "\$line" || "\$line" == \#* || "\$line" != *=* ]] && continue
+    key="\${line%%=*}"
+    val="\${line#*=}"
+    if [[ "\$key" =~ ^[A-Z0-9_]+$ ]]; then
+      export "\$key=\$val"
+    fi
+  done < "\$file"
+}
+
 start() {
   if is_up; then echo "[✓] mcp-vault 已在執行中"; else
-    set -a; . "$ENV_FILE"; set +a
-    nohup sudo -u mcp-vault env $(cat $ENV_FILE | xargs) node $INSTALL_DIR/dist/index.js >> $LOG_DIR/server.log 2>&1 &
+    (
+      load_env_file "\$ENV_FILE"
+      nohup sudo --preserve-env=PORT,HOST,VAULT_DIR,DATA_DIR,JWT_SECRET,AUTH_PASSWORD,PUBLIC_URL,ALLOWED_REDIRECT_ORIGINS -u mcp-vault node "\$INSTALL_DIR/dist/index.js" >> "\$LOG_DIR/server.log" 2>&1 &
+    )
     sleep 1
-    is_up && echo "[✓] mcp-vault 已啟動(log: $LOG_DIR/server.log)" || { echo "[✗] 啟動失敗,看 log: tail -50 $LOG_DIR/server.log"; exit 1; }
+    is_up && echo "[✓] mcp-vault 已啟動(log: \$LOG_DIR/server.log)" || { echo "[✗] 啟動失敗,看 log: tail -50 \$LOG_DIR/server.log"; exit 1; }
   fi
-  if [[ -n "$TOKEN_FILE" ]] && ! cf_up; then
-    nohup /usr/local/bin/cloudflared tunnel --no-autoupdate run --token "$(cat $TOKEN_FILE)" >> $LOG_DIR/cloudflared.log 2>&1 &
+  if [[ -n "\$TOKEN_ENV_FILE" ]] && [[ -f "\$TOKEN_ENV_FILE" ]] && ! cf_up; then
+    (
+      load_env_file "\$TOKEN_ENV_FILE"
+      nohup /usr/local/bin/cloudflared tunnel --no-autoupdate run >> "\$LOG_DIR/cloudflared.log" 2>&1 &
+    )
     sleep 2
-    cf_up && echo "[✓] cloudflared 已啟動(log: $LOG_DIR/cloudflared.log)" || echo "[!] cloudflared 似乎沒起來,看 log: tail -50 $LOG_DIR/cloudflared.log"
+    cf_up && echo "[✓] cloudflared 已啟動(log: \$LOG_DIR/cloudflared.log)" || echo "[!] cloudflared 似乎沒起來,看 log: tail -50 \$LOG_DIR/cloudflared.log"
   fi
 }
 stop() {
@@ -325,9 +359,9 @@ stop() {
 }
 status() {
   is_up && echo "[✓] mcp-vault 執行中" || echo "[✗] mcp-vault 未執行"
-  [[ -n "$TOKEN_FILE" ]] && { cf_up && echo "[✓] cloudflared 執行中" || echo "[✗] cloudflared 未執行"; }
+  [[ -n "\$TOKEN_ENV_FILE" ]] && { cf_up && echo "[✓] cloudflared 執行中" || echo "[✗] cloudflared 未執行"; }
 }
-case "${1:-}" in
+case "\${1:-}" in
   start) start ;;
   stop) stop ;;
   restart) stop; sleep 1; start ;;
@@ -335,7 +369,7 @@ case "${1:-}" in
   *) echo "用法: mcp-vault-ctl start|stop|restart|status"; exit 1 ;;
 esac
 EOF
-  chmod +x /usr/local/bin/mcp-vault-ctl
+  chmod 755 /usr/local/bin/mcp-vault-ctl
   /usr/local/bin/mcp-vault-ctl start
   log "已用背景程序模式啟動。之後可用 mcp-vault-ctl start/stop/status 管理。"
 fi
@@ -353,8 +387,15 @@ if [[ -n "$TUNNEL_TOKEN_FILE" ]]; then
   ask "在此貼上你的公開網址(https://...): "
   read -r PUBLIC_URL
   if [[ -n "$PUBLIC_URL" ]]; then
-    sed -i '/^PUBLIC_URL=/d' "$ENV_FILE"
-    echo "PUBLIC_URL=$PUBLIC_URL" >> "$ENV_FILE"
+    if [[ ! "$PUBLIC_URL" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+      fail "無效的 PUBLIC_URL(必須為 https://... 且不含空白或特殊字元)。"
+    fi
+    (
+      umask 077
+      sed -i '/^PUBLIC_URL=/d' "$ENV_FILE"
+      printf 'PUBLIC_URL=%s\n' "$PUBLIC_URL" >> "$ENV_FILE"
+      chmod 600 "$ENV_FILE"
+    )
     if [[ "$RUNTIME" == "systemd" ]]; then
       systemctl restart mcp-vault
     else
